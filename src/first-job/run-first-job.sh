@@ -17,5 +17,8 @@
 # Here, two tasks are started per node, each with 2 cores and 250 MB of memory.
 # srun may override these allocations if specified.
 # See the Slurm chapter for details.
+echo "Launching your first job..."
 srun --output=your-first-job_%t.txt \
     python first-job.py
+
+echo Done
