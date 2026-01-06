@@ -9,9 +9,9 @@
 
 
 # step 0
-srun --mem=400M -n1 --output=test-parallel-step-mem-contention_%s_%t.txt say_hello.sh &
+srun --mem=100M -n1 --output=test-parallel-step-mem-contention_%s_%t.txt say-hello.sh &
 # step 1
-srun --mem=400M -n1 --output=test-parallel-step-mem-contention_%s_%t.txt say_hello.sh &
+srun --mem=100M -n1 --output=test-parallel-step-mem-contention_%s_%t.txt say-hello.sh &
 
 wait # wait for all background processes to finish
 
