@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Outputs
+*.pth
+*.txt
+*.log
+*.out
