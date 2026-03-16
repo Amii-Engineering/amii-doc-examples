@@ -15,11 +15,34 @@ from sklearn.preprocessing import StandardScaler
 import numpy as np
 
 
+CHECKPOINT_DIR = "ddp_checkpoints"
+SAVE_EVERY_N_EPOCHS = 5
 NUM_EPOCHS = 10
+RESUME_FROM_LAST_CHECKPOINT = True
+
 
 def setup_comm(rank, local_rank, world_size):
     backend = "nccl"
     dist.init_process_group(backend, rank=rank, world_size=world_size, device_id=torch.device(f"cuda:{local_rank}"))
+
+def save_checkpoint(model, optimizer, epoch, checkpoint_id):
+    model_to_save = model.module if isinstance(model, DDP) else model
+    state_dict = {
+        "model_state_dict": model_to_save.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "epoch": epoch
+    }
+    torch.save(state_dict, checkpoint_id)
+    print(f"Checkpoint saved for epoch {epoch} at {checkpoint_id}")
+
+def load_checkpoint(model, optimizer, checkpoint_id, device):
+    state_dict = torch.load(checkpoint_id, map_location=device)
+    model_to_load = model.module if isinstance(model, DDP) else model
+    model_to_load.load_state_dict(state_dict["model_state_dict"])
+    optimizer.load_state_dict(state_dict["optimizer_state_dict"])
+    print(f"Checkpoint loaded from {checkpoint_id} at epoch {state_dict['epoch']}")
+    return state_dict["epoch"]
+
 
 def main(rank, local_rank, world_size):
     seed = rank
@@ -57,6 +80,9 @@ def main(rank, local_rank, world_size):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+    if rank == 0:
+        os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+
     # --- 2. Load and Preprocess Real Data ---
     # Load the dataset
     data = load_breast_cancer()
@@ -80,26 +106,43 @@ def main(rank, local_rank, world_size):
     # Create DataLoader
     batch_size = 8
     train_data = TensorDataset(X_train_tensor, y_train_tensor)
+    if rank == 0:
+        print(f"Total training samples: {len(train_data)}")
+        print(f"Batch size: {batch_size}")
+        
     distributed_sampler = DistributedSampler(train_data, num_replicas=world_size, rank=rank)
     train_loader = DataLoader(train_data, batch_size=batch_size, sampler=distributed_sampler, drop_last=True)
+    if len(train_loader) == 0:
+        raise ValueError(
+            f"No full batches available per rank with batch_size={batch_size} and world_size={world_size}. "
+            "Reduce world_size, lower batch_size, or disable drop_last."
+        )
 
-    # Instantiate the model and MOVE IT TO THE GPU
     model = CancerClassifier().to(device)
-    model = DDP(model, device_ids=[local_rank])
-    # --- 4. Define Loss and Optimizer ---
-    # BCELoss is suitable for binary classification with a Sigmoid output
-    criterion = nn.BCELoss() 
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
+    start_epoch = 0
+    latest_ckpt = os.path.join(CHECKPOINT_DIR, "latest")
+    if RESUME_FROM_LAST_CHECKPOINT and os.path.exists(latest_ckpt):
+        print(f"Resuming from checkpoint: {latest_ckpt}")
+        start_epoch = load_checkpoint(model, optimizer, checkpoint_id=latest_ckpt, device=device) + 1
+        print(f"Resumed at epoch {start_epoch}")
+
+    model = DDP(model, device_ids=[local_rank])
+    # --- 4. Define Loss and Optimizer ---
+    # BCEWithLogitsLoss is more numerically stable than Sigmoid + BCELoss.
+    criterion = nn.BCEWithLogitsLoss()
+
     print(f"\nTraining model with ddp for {NUM_EPOCHS} epochs on {device}...")
-    for epoch in range(NUM_EPOCHS):
+    for epoch in range(start_epoch, NUM_EPOCHS):
         model.train()
         total_loss = 0
+        batch_count = 0
         distributed_sampler.set_epoch(epoch)
         print(f"Epoch: {epoch}")
         print("===============================================")
 
-        for batch_idx, (data, target) in enumerate(train_loader):
+        for _, (data, target) in enumerate(train_loader):
             # 1. CRITICAL: Move data batches to the GPU/device
             data, target = data.to(device), target.to(device)
 
@@ -112,20 +155,24 @@ def main(rank, local_rank, world_size):
             # 4. Calculate loss
             loss = criterion(output, target)
             total_loss += loss.item()
+            batch_count += 1
 
             # 5. Backward pass and optimization
             loss.backward()
             optimizer.step()
 
-        avg_loss = total_loss / len(train_loader)
-        if rank == 0:
-            print(f"batch count: {batch_idx + 1}\n")
-            if (epoch + 1) % 10 == 0:
-                print(f"Epoch [{epoch+1}/{NUM_EPOCHS}], Loss: {avg_loss:.4f}")
+        metrics = torch.tensor([total_loss, batch_count], device=device, dtype=torch.float32)
+        dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
+        global_batch_count = int(metrics[1].item())
+        avg_loss = metrics[0].item() / global_batch_count
 
-    if rank == 0:
-        torch.save(model.module.state_dict(), "cancer_classifier.pth")
-        print("Model saved to cancer_classifier.pth")
+        print(f"batch count: {batch_count}\n")
+        if rank == 0 and (epoch + 1) % 10 == 0:
+            print(f"Epoch [{epoch+1}/{NUM_EPOCHS}], Loss: {avg_loss:.4f}")
+
+        if rank == 0 and ((epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 or epoch == NUM_EPOCHS - 1):
+            ckpt_id = os.path.join(CHECKPOINT_DIR, "latest")
+            save_checkpoint(model, optimizer, epoch, ckpt_id)
 
     dist.destroy_process_group()
     if rank == 0:
@@ -178,7 +225,6 @@ class CancerClassifier(nn.Module):
             nn.Linear(HIDDEN_UNITS, HIDDEN_UNITS),
             nn.ReLU(),
             nn.Linear(HIDDEN_UNITS, OUTPUT_FEATURES),
-            nn.Sigmoid() # Sigmoid for binary classification output (0 to 1)
         )
 
     def forward(self, x):

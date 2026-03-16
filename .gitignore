@@ -10,7 +10,9 @@ wheels/
 .venv
 
 # Outputs
-*.pth
 *.txt
 *.log
 *.out
+
+# Checkpoints
+*checkpoints/
