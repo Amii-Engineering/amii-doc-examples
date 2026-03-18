@@ -118,8 +118,8 @@ def main(rank, local_rank, world_size):
             "Reduce world_size, lower batch_size, or disable drop_last."
         )
 
+    # --- 3. Create and wrap model with DDP ---
     model = CancerClassifier().to(device)
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
 
     start_epoch = 0
     latest_ckpt = os.path.join(CHECKPOINT_DIR, "latest")
@@ -129,10 +129,13 @@ def main(rank, local_rank, world_size):
         print(f"Resumed at epoch {start_epoch}")
 
     model = DDP(model, device_ids=[local_rank])
+    
     # --- 4. Define Loss and Optimizer ---
     # BCEWithLogitsLoss is more numerically stable than Sigmoid + BCELoss.
     criterion = nn.BCEWithLogitsLoss()
+    optimizer = optim.Adam(model.parameters(), lr=0.001)
 
+    # --- 5. Training Loop ---
     print(f"\nTraining model with ddp for {NUM_EPOCHS} epochs on {device}...")
     for epoch in range(start_epoch, NUM_EPOCHS):
         model.train()
